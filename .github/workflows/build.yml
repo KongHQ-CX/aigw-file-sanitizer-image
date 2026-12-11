@@ -1,8 +1,11 @@
 name: build
 
-# Every push/PR: plugin unit tests on the AIGW 2.3.3 runtime (pongo), image build, boot smoke.
-# A `v*` tag additionally builds amd64 + arm64, publishes to GHCR, and re-checks the
-# published digest.
+# Two variants of the same image, one per AI Gateway version:
+#   2.3.3      - GA base, kong/kong-ai-gateway
+#   2.4.0-rc.2 - release-candidate base, kong/kong-ai-gateway-dev
+# Every push/PR: plugin unit tests (pongo) on each runtime, amd64 build + boot smoke per variant.
+# A `v*` tag additionally builds amd64 + arm64 per variant, publishes to GHCR as
+# <version>-aigw<aigw>, and re-checks each published digest.
 on:
   push:
     branches: [main]
@@ -11,8 +14,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published tag to verify
-        default: "0.1.0"
+        description: Published tag to verify, e.g. 0.2.0-aigw2.4.0-rc.2
+        required: true
 
 permissions:
   contents: read
@@ -23,10 +26,20 @@ env:
 jobs:
   unit-tests:
     if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - aigw: 2.3.3
+            test_image: kong/kong-ai-gateway:2.3.3
+            kong_version: 2.3.3
+          - aigw: 2.4.0-rc.2
+            test_image: kong/kong-ai-gateway-dev:2.4.0-rc.2
+            kong_version: 2.4.0
+    name: unit-tests (${{ matrix.aigw }})
     runs-on: ubuntu-latest
-    # Same runtime as the image base (ubuntu flavour, which pongo can build on).
     env:
-      KONG_IMAGE: kong/kong-ai-gateway:2.3.3
+      KONG_IMAGE: ${{ matrix.test_image }}
     defaults:
       run:
         working-directory: plugin
@@ -34,11 +47,24 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Kong/kong-pongo-action@v1
         with:
-          kong_version: 2.3.3
+          kong_version: ${{ matrix.kong_version }}
       - run: pongo run
 
   image:
     if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix: &variants
+        include:
+          - aigw: 2.3.3
+            base: kong/kong-ai-gateway:2.3.3-distroless@sha256:0dfe00701224f93db879fe3d4b1d85e1a7c39955b6ff14b01a06318c15306629
+            base_name: kong/kong-ai-gateway:2.3.3-distroless
+            expect: 2.3.3
+          - aigw: 2.4.0-rc.2
+            base: kong/kong-ai-gateway-dev:2.4.0-rc.2-distroless@sha256:c47ec5ba33376fb329d1b23b1df790199327f7a961bd5a5693acef6229a59917
+            base_name: kong/kong-ai-gateway-dev:2.4.0-rc.2-distroless
+            expect: 2.4.0
+    name: image (${{ matrix.aigw }})
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,16 +76,25 @@ jobs:
           load: true
           tags: aigw-file-sanitizer:test
           build-args: |
+            BASE=${{ matrix.base }}
+            BASE_NAME=${{ matrix.base_name }}
+            AIGW=${{ matrix.aigw }}
             VERSION=ci
             REVISION=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.aigw }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.aigw }}
       - name: Boot smoke (DB-less, plugin loaded)
+        env:
+          EXPECT_VERSION: ${{ matrix.expect }}
         run: ci/smoke.sh aigw-file-sanitizer:test
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [unit-tests, image]
+    strategy:
+      fail-fast: false
+      matrix: *variants
+    name: publish (${{ matrix.aigw }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -79,8 +114,10 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{version}}-aigw2.3.3
+            type=semver,pattern={{version}},suffix=-aigw${{ matrix.aigw }}
+          labels: |
+            org.opencontainers.image.description=Kong AI Gateway ${{ matrix.aigw }} with the ai-file-sanitizer custom policy (CX preview, not a supported Kong build)
+            org.opencontainers.image.base.name=${{ matrix.base_name }}
       - id: build
         uses: docker/build-push-action@v6
         with:
@@ -88,13 +125,18 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
+            BASE=${{ matrix.base }}
+            BASE_NAME=${{ matrix.base_name }}
+            AIGW=${{ matrix.aigw }}
             VERSION=${{ github.ref_name }}
             REVISION=${{ github.sha }}
-          cache-from: type=gha
+          cache-from: type=gha,scope=${{ matrix.aigw }}
       - name: Verify published image (platforms, pull by digest, boot smoke)
         env:
           REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          EXPECT_VERSION: ${{ matrix.expect }}
         run: |
           manifest=$(docker buildx imagetools inspect "$REF")
           echo "$manifest"
@@ -104,7 +146,7 @@ jobs:
           docker image inspect "$REF" --format '{{json .Config.Labels}}'
           ci/smoke.sh "$REF"
           {
-            echo "### Published"
+            echo "### Published (${{ matrix.aigw }})"
             echo "${{ steps.meta.outputs.tags }}"
             echo "digest: \`${{ steps.build.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -131,4 +173,5 @@ jobs:
           docker buildx imagetools inspect "$REF"
           docker pull "$REF"
           docker image inspect "$REF" --format '{{json .Config.Labels}}'
+          case "$REF" in *aigw2.4.0*) export EXPECT_VERSION=2.4.0 ;; *) export EXPECT_VERSION=2.3.3 ;; esac
           ci/smoke.sh "$REF"

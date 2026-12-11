@@ -1,6 +1,6 @@
 # aigw-file-sanitizer image
 
-Kong AI Gateway **2.3.3** (GA) with the `ai-file-sanitizer` custom policy from
+Kong AI Gateway with the `ai-file-sanitizer` custom policy from
 [KongHQ-CX/kong-file-sanitizer](https://github.com/KongHQ-CX/kong-file-sanitizer) added. The
 policy sanitizes the text content of `llm/v1/files` uploads before they reach the provider, using
 the same AI PII Anonymizer service contract as the built-in `ai-sanitizer`.
@@ -11,12 +11,16 @@ the same AI PII Anonymizer service contract as the built-in `ai-sanitizer`.
 
 ## Image
 
-```text
-ghcr.io/konghq-cx/aigw-file-sanitizer:<version>
-```
+Two variants, one per AI Gateway version:
+
+| Tag | Base (pinned by digest) |
+| --- | --- |
+| `ghcr.io/konghq-cx/aigw-file-sanitizer:<version>-aigw2.4.0-rc.2` | `kong/kong-ai-gateway-dev:2.4.0-rc.2-distroless` (release candidate) |
+| `ghcr.io/konghq-cx/aigw-file-sanitizer:<version>-aigw2.3.3` | `kong/kong-ai-gateway:2.3.3-distroless` (GA) |
+
+`0.1.0` and `0.1.0-aigw2.3.3` are the first release, 2.3.3 only.
 
 - Platforms: `linux/amd64`, `linux/arm64`
-- Base: `kong/kong-ai-gateway:2.3.3-distroless`, pinned by digest
 - Plugin: `kong/plugins/ai-file-sanitizer` at the commit in [`PLUGIN_REF`](PLUGIN_REF)
 - `KONG_PLUGINS=bundled,ai-file-sanitizer` is set in the image
 
@@ -90,10 +94,14 @@ ai_gateway_policies:
 Attach `file-pii-sanitizer` to an AI model with the `files` capability. The full set of fields is
 documented in [`plugin/Readme.md`](plugin/Readme.md).
 
-## What was tested (2026-12-11, Konnect hybrid, AIGW 2.3.3, dlp-presidio 0.1.0)
+## What was tested (2026-12-11, Konnect hybrid, dlp-presidio 0.1.0)
 
-- Plugin unit suite on the 2.3.3 runtime: 108 of 108.
-- Konnect reports the data plane `FULLY_COMPATIBLE`.
+Both variants, same results unless noted:
+
+- Plugin unit suite on the 2.3.3 and 2.4.0-rc.2 runtimes: 108 of 108 each.
+- Konnect: `FULLY_COMPATIBLE` on 2.3.3. On 2.4.0-rc.2 Konnect reports
+  `INCOMPATIBLE` with warning `AG109` (Konnect accepts `min_runtime_version` up to 2.3 only);
+  config still synced and traffic flowed.
 - `/files` uploads, 9 of 9:
   - `text/plain`, `text/csv`, and `.txt` sent as `application/octet-stream`: PII masked before
     the provider, the `purpose` part kept;
@@ -108,8 +116,11 @@ documented in [`plugin/Readme.md`](plugin/Readme.md).
 
 - **Text uploads only.** PDF, Office and image uploads are refused (or bypassed, if
   `on_unsupported_file: bypass`). The plugin sends the file's text to the service in one call.
-- **Chat `role=system` content is not sanitized** by the built-in `ai-sanitizer` on 2.3.3.
-- **The built-in `ai-sanitizer` breaks Claude tool requests on 2.3.3.** On an Anthropic-format
+- **Chat `role=system` content is not sanitized** by the built-in `ai-sanitizer` (2.3.3 and
+  2.4.0-rc.2).
+- **2.4.0-rc.2 is a release candidate**, not a supported release.
+- **The built-in `ai-sanitizer` breaks Claude tool requests on 2.3.3** (fixed in the
+  2.4.0-rc.2 variant, where `tools` is forwarded unchanged and PII is still masked). On an Anthropic-format
   route it rebuilds the request and drops `type`, `input_schema` and the server-tool fields from
   every entry in `tools` (for example `web_search_20250305` arrives as `{"name": "web_search"}`).
   Anthropic then rejects the request with a 400. This is the upstream issue fixed by kong-ee
@@ -123,13 +134,17 @@ documented in [`plugin/Readme.md`](plugin/Readme.md).
 ## Build and test
 
 ```bash
-docker build -t aigw-file-sanitizer .
-ci/smoke.sh aigw-file-sanitizer           # DB-less boot, plugin loaded, version 2.3.3
+docker build -t aigw-file-sanitizer .                       # 2.3.3 variant (default)
+ci/smoke.sh aigw-file-sanitizer
+docker build -t aigw-file-sanitizer:rc2 \
+  --build-arg BASE=kong/kong-ai-gateway-dev:2.4.0-rc.2-distroless@sha256:c47ec5ba33376fb329d1b23b1df790199327f7a961bd5a5693acef6229a59917 \
+  --build-arg BASE_NAME=kong/kong-ai-gateway-dev:2.4.0-rc.2-distroless --build-arg AIGW=2.4.0-rc.2 .
+EXPECT_VERSION=2.4.0 ci/smoke.sh aigw-file-sanitizer:rc2
 cd plugin && KONG_IMAGE=kong/kong-ai-gateway:2.3.3 pongo run
 ```
 
-CI runs all three on every push, and on a `v*` tag publishes both platforms and re-checks the
-published digest.
+CI runs these for both variants on every push, and on a `v*` tag publishes both variants for
+both platforms and re-checks each published digest.
 
 ## Update the plugin
 
