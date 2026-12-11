@@ -40,15 +40,26 @@ jobs:
     runs-on: ubuntu-latest
     env:
       KONG_IMAGE: ${{ matrix.test_image }}
-    defaults:
-      run:
-        working-directory: plugin
+      KONG_VERSION: ${{ matrix.kong_version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: Kong/kong-pongo-action@v1
+      # Pongo is installed by hand rather than via kong-pongo-action: Pongo validates the version
+      # the image reports, and AI Gateway 2.4.0 is not in its list (2.4.0 there means the 2021
+      # CE release). Adding the entry lets it build on the AIGW image named in KONG_IMAGE.
+      # ponytail: drop this once Pongo lists AI Gateway 2.4.x.
+      - uses: actions/checkout@v4
         with:
-          kong_version: ${{ matrix.kong_version }}
-      - run: pongo run
+          repository: Kong/kong-pongo
+          path: kong-pongo
+      - name: Install Pongo
+        run: |
+          ver=kong-pongo/assets/kong_CE_versions.ver
+          grep -qx "$KONG_VERSION" "$ver" || echo "$KONG_VERSION" >> "$ver"
+          sort -V -o "$ver" "$ver"
+          echo "$GITHUB_WORKSPACE/kong-pongo" >> "$GITHUB_PATH"
+      - name: Unit tests
+        working-directory: plugin
+        run: pongo.sh run
 
   image:
     if: github.event_name != 'workflow_dispatch'
