@@ -54,8 +54,14 @@ jobs:
       - name: Install Pongo
         run: |
           ver=kong-pongo/assets/kong_CE_versions.ver
-          grep -qx "$KONG_VERSION" "$ver" || echo "$KONG_VERSION" >> "$ver"
-          sort -V -o "$ver" "$ver"
+          if ! grep -qx "$KONG_VERSION" "$ver"; then
+            echo "$KONG_VERSION" >> "$ver"
+            sort -V -o "$ver" "$ver"
+          fi
+          # Pongo copies kong-versions/<version>/kong into the test image as dev files. The plugin
+          # specs do not load spec.helpers, so the nearest CE helpers are enough to build.
+          kv=kong-pongo/kong-versions
+          [ -d "$kv/$KONG_VERSION" ] || cp -r "$kv/2.4.1" "$kv/$KONG_VERSION"
           echo "$GITHUB_WORKSPACE/kong-pongo" >> "$GITHUB_PATH"
       - name: Unit tests
         working-directory: plugin
