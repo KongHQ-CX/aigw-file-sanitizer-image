@@ -1,0 +1,134 @@
+name: build
+
+# Every push/PR: plugin unit tests on the AIGW 2.3.3 runtime (pongo), image build, boot smoke.
+# A `v*` tag additionally builds amd64 + arm64, publishes to GHCR, and re-checks the
+# published digest.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published tag to verify
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/konghq-cx/aigw-file-sanitizer
+
+jobs:
+  unit-tests:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Same runtime as the image base (ubuntu flavour, which pongo can build on).
+    env:
+      KONG_IMAGE: kong/kong-ai-gateway:2.3.3
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Kong/kong-pongo-action@v1
+        with:
+          kong_version: 2.3.3
+      - run: pongo run
+
+  image:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build (amd64, loaded locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: aigw-file-sanitizer:test
+          build-args: |
+            VERSION=ci
+            REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Boot smoke (DB-less, plugin loaded)
+        run: ci/smoke.sh aigw-file-sanitizer:test
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [unit-tests, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{version}}-aigw2.3.3
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha
+      - name: Verify published image (platforms, pull by digest, boot smoke)
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+        run: |
+          manifest=$(docker buildx imagetools inspect "$REF")
+          echo "$manifest"
+          grep -q "linux/amd64" <<< "$manifest"
+          grep -q "linux/arm64" <<< "$manifest"
+          docker pull "$REF"
+          docker image inspect "$REF" --format '{{json .Config.Labels}}'
+          ci/smoke.sh "$REF"
+          {
+            echo "### Published"
+            echo "${{ steps.meta.outputs.tags }}"
+            echo "digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    # Manual re-check of an already published tag: Actions -> build -> Run workflow.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Inspect and boot smoke
+        env:
+          REF: ${{ env.IMAGE }}:${{ inputs.tag }}
+        run: |
+          docker buildx imagetools inspect "$REF"
+          docker pull "$REF"
+          docker image inspect "$REF" --format '{{json .Config.Labels}}'
+          ci/smoke.sh "$REF"

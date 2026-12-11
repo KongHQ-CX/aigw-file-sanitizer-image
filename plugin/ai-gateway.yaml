@@ -1,0 +1,158 @@
+# kongctl declarative configuration for ai-file-sanitizer on AI Gateway 2.x.
+#
+#   kongctl diff --mode apply -f ai-gateway.yaml
+#   kongctl apply -f ai-gateway.yaml
+#
+# Two AI Models, because the entity model keeps them apart: `generate` is a `model`-type
+# capability and `files` is an `api`-type one, and the docs are explicit that API capabilities
+# are set on a dedicated model. That split is also what lets each model carry its own sanitizer:
+# an AI Policy of one type may be attached to an entity only once.
+#
+# The file sanitizer runs the plugin installed on the data planes, so its AI Custom Policy is
+# `type: installed` and ships only a schema. See Readme.md for the install step.
+#
+# Replace AI_GATEWAY_ID, and run `kongctl explain ai_gateway_models` / `ai_gateway_policies`
+# if your kongctl version disagrees with any field below.
+
+_defaults:
+  kongctl:
+    namespace: ai-platform
+
+ai_gateways:
+  - ref: ai-gateway
+    name: ai-gateway
+    display_name: AI Gateway
+    description: Chat and file-upload traffic, with PII sanitized on both.
+    # Konnect accepts 2.0-2.3 today; no field below needs a newer runtime, and a 2.4 data plane
+    # connects to a 2.3 gateway as fully compatible.
+    min_runtime_version: "2.3"
+
+ai_gateway_model_providers:
+  - ref: openai
+    ai_gateway: !ref ai-gateway
+    name: openai
+    display_name: OpenAI
+    type: openai
+    config:
+      auth:
+        type: basic
+        headers:
+          - name: Authorization
+            value: !secret {source: !env OPENAI_API_KEY}
+
+# Registers the installed plugin as an AI Policy type. This is the schema-only document; the
+# handler is the rock on the data plane.
+ai_gateway_custom_policies:
+  - ref: ai-file-sanitizer-type
+    ai_gateway: !ref ai-gateway
+    name: ai-file-sanitizer
+    type: installed
+    display_name: AI File Sanitizer
+    schema: !file ./kong/plugins/ai-file-sanitizer/custom-policy-schema.lua
+
+ai_gateway_policies:
+  # Chat, sanitizing the request only. `recover_redacted` is left at its default of true, which
+  # puts the original values back into the answer, so the model never sees the PII and the client
+  # still does. That pairing is only legal while `sanitization_mode` is INPUT: a policy that also
+  # sanitizes the response would undo its own redaction, and the schema refuses the pair.
+  - ref: chat-pii-sanitizer
+    ai_gateway: !ref ai-gateway
+    name: chat-pii-sanitizer
+    display_name: PII Sanitizer - Chat
+    type: ai-sanitizer
+    enabled: true
+    global: false
+    config:
+      host: pii-service.internal
+      port: 8080
+      scheme: http
+      anonymize:
+        - all_and_credentials
+      sanitization_mode: INPUT
+      stop_on_error: true
+      rejection_mode: verbose
+
+  # File uploads. `block_if_detected` is off, so an upload is masked and forwarded; set it to
+  # true to refuse an upload that carries PII instead.
+  - ref: file-pii-sanitizer
+    ai_gateway: !ref ai-gateway
+    name: file-pii-sanitizer
+    display_name: PII Sanitizer - File Uploads
+    type: ai-file-sanitizer
+    enabled: true
+    global: false
+    config:
+      host: pii-service.internal
+      port: 8080
+      scheme: http
+      anonymize:
+        - all_and_credentials
+      file_mime_allowlist:
+        - text/plain
+        - text/markdown
+        - text/csv
+        - application/json
+        - application/jsonl
+      on_unsupported_file: reject
+      max_file_size: 4194304
+      stop_on_error: true
+      block_if_detected: false
+      rejection_mode: verbose
+
+ai_gateway_models:
+  # Chat traffic: `model` type, `generate` capability, text sanitizer attached.
+  - ref: chat-model
+    ai_gateway: !ref ai-gateway
+    name: chat-model
+    display_name: Chat
+    type: model
+    capabilities:
+      - generate
+    formats:
+      - type: openai
+    targets:
+      - name: gpt-4o
+        provider: openai
+        config:
+          type: openai
+    config:
+      route:
+        paths:
+          - /v1
+        model:
+          body_param: model
+          values:
+            - chat-model
+      logging:
+        payloads: false
+    policies:
+      - !ref chat-pii-sanitizer#name
+
+  # File uploads: `api` type, `files` capability, file sanitizer attached.
+  #
+  # `max_request_body_size` has to sit above the sanitizer's `max_file_size`, or an upload is
+  # rejected before the plugin sees it. The default is 8 MB.
+  - ref: files-model
+    ai_gateway: !ref ai-gateway
+    name: files-model
+    display_name: Files
+    type: api
+    capabilities:
+      - files
+    formats:
+      - type: openai
+    targets:
+      # Uploads do not select a model, but the schema still requires a name here.
+      - name: openai-files
+        provider: openai
+        config:
+          type: openai
+    config:
+      route:
+        paths:
+          - /v1
+      max_request_body_size: 16777216
+      logging:
+        payloads: false
+    policies:
+      - !ref file-pii-sanitizer#name
